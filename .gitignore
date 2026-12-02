@@ -1,0 +1,7 @@
+# Credenciales reales (solo se sube .env.example)
+.env
+
+# Kubeconfig: credenciales de administrador del clúster
+kubeconfig*
+*.kubeconfig
+.kube/
