@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-html
+  namespace: mini-nortelog
+  labels:
+    app: web
+    part-of: mini-nortelog
+data:
+  index.html: |
+    <!DOCTYPE html>
+    <html lang="es">
+    <head>
+      <meta charset="utf-8">
+      <title>NorteLog</title>
+    </head>
+    <body style="font-family: Arial, sans-serif; text-align: center; margin-top: 80px;">
+      <h1>NorteLog</h1>
+      <p>Logística del norte, entregas a tiempo</p>
+      <p>Desplegado en Kubernetes por Marcos Gutiérrez</p>
+      <p>03/12/2026</p>
+    </body>
+    </html>
