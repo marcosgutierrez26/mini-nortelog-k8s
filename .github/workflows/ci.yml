@@ -8,12 +8,16 @@ permissions:
   contents: read
   pull-requests: read
 
+env:
+  K3D_VERSION: v5.9.0
+  KUBECTL_VERSION: v1.37.2
+  KUBECONFORM_VERSION: v0.7.0
+
 jobs:
   validar:
     runs-on: ubuntu-latest
     steps:
-      - name: Descargar el código
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
@@ -22,7 +26,60 @@ jobs:
           pip install yamllint
           yamllint .
 
+      - name: Instalar kubectl y kubeconform
+        run: |
+          curl -fsSLo kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          sudo install kubectl /usr/local/bin/kubectl
+          KC_URL="https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}"
+          curl -fsSL "${KC_URL}/kubeconform-linux-amd64.tar.gz" | tar xz kubeconform
+          sudo install kubeconform /usr/local/bin/kubeconform
+
+      - name: kubeconform
+        run: kubectl kustomize k8s/ | kubeconform -strict -summary -
+
       - name: gitleaks
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  desplegar:
+    needs: validar
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar kubectl y k3d
+        run: |
+          curl -fsSLo kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          sudo install kubectl /usr/local/bin/kubectl
+          curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=${K3D_VERSION} bash
+
+      - name: Crear el clúster
+        run: make cluster
+
+      - name: Esperar a Traefik
+        run: |
+          timeout 300 bash -c 'until kubectl -n kube-system get deployment traefik >/dev/null 2>&1; do sleep 5; done'
+          kubectl -n kube-system rollout status deployment/traefik --timeout=180s
+
+      - name: Secret desde .env.example
+        run: |
+          cp .env.example .env
+          make secret
+
+      - name: Desplegar
+        run: make deploy
+
+      - name: Probar
+        run: make test
+
+      - name: Diagnóstico si falla
+        if: failure()
+        run: |
+          kubectl get all -A
+          kubectl get events -n mini-nortelog --sort-by=.lastTimestamp
+
+      - name: Borrar el clúster
+        if: always()
+        run: k3d cluster delete mini-nortelog
