@@ -22,10 +22,10 @@ deploy:
 
 test:
 	@echo "== web =="
-	curl -fsS -H "Host: web.nortelog.localhost" $(URL) | grep -q NorteLog && echo "OK web"
+	curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -H "Host: web.nortelog.localhost" $(URL) | grep -q NorteLog && echo "OK web"
 	@echo "== envios =="
-	curl -fsS -H "Host: envios.nortelog.localhost" $(URL) | grep -q Hostname && echo "OK envios"
+	curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -H "Host: envios.nortelog.localhost" $(URL) | grep -q Hostname && echo "OK envios"
 	@echo "== adminer =="
-	curl -fsS -o /dev/null -H "Host: adminer.nortelog.localhost" $(URL) && echo "OK adminer"
+	curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -o /dev/null -H "Host: adminer.nortelog.localhost" $(URL) && echo "OK adminer"
 	@echo "== postgres =="
 	kubectl exec -n $(NS) deployment/postgres -- pg_isready && echo "OK postgres"
