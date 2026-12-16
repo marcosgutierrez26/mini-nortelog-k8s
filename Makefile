@@ -20,7 +20,8 @@ deploy:
 	kubectl rollout status deployment/envios -n $(NS) --timeout=120s
 	kubectl rollout status deployment/postgres -n $(NS) --timeout=180s
 	kubectl rollout status deployment/adminer -n $(NS) --timeout=120s
-
+	timeout 300 sh -c 'until kubectl -n kube-system get deployment traefik >/dev/null 2>&1; do sleep 5; done'
+	kubectl -n kube-system rollout status deployment/traefik --timeout=180s
 test:
 	@echo "== web =="
 	curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -H "Host: web.nortelog.localhost" $(URL) | grep -q NorteLog && echo "OK web"
