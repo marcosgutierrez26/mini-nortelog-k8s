@@ -1,124 +1,168 @@
-# Pruebas de mini-nortelog-k8s
+# mini-nortelog-k8s
 
-Pruebas manuales realizadas el 16/12/2026 sobre el clúster k3d local
-(1 server + 2 agents, K3s v1.37.2). Las capturas están en la memoria del proyecto.
+[![CI](https://github.com/marcosgutierrez26/mini-nortelog-k8s/actions/workflows/ci.yml/badge.svg)](https://github.com/marcosgutierrez26/mini-nortelog-k8s/actions/workflows/ci.yml)
 
-| N.º | Prueba | Resultado |
-|-----|--------|-----------|
-| 1 | Autorreparación | Superada |
-| 2 | Reparto de carga | Superada |
-| 3 | Escalado 3 → 5 → 2 | Superada |
-| 4 | Actualización fallida y vuelta atrás | Superada |
-| 5 | Caída de un nodo | Superada, con hallazgo |
-| 6 | Persistencia en tres niveles | Superada |
-| 7 | Reconstrucción total | Superada, con corrección |
+## 1. Qué es
 
-## 1. Autorreparación
+Despliegue de los servicios de NorteLog, una empresa ficticia de logística, en un clúster Kubernetes local
+creado con k3d. Todo está definido como código y se levanta con `make cluster secret deploy test`.
 
-**Objetivo:** comprobar que Kubernetes repone un pod borrado.
+> **Summary (EN):** Local Kubernetes lab with k3d (1 server + 2 agents) running a fictional logistics company's services:
+> an nginx website, a shipment-tracking service, PostgreSQL with persistent storage and Adminer, all behind Traefik.
+> Reproducible with `make`, and deployed to a clean k3d cluster on every push by GitHub Actions.
 
-```bash
-kubectl delete pod -n mini-nortelog <pod-de-envios> --wait=false
-kubectl get pods -n mini-nortelog -l app=envios -w
-kubectl get deployment envios -n mini-nortelog
+## 2. Arquitectura
+
+**Exterior:** Windows, WSL y los contenedores de k3d.
+
+```mermaid
+flowchart LR
+  subgraph WIN["Windows 11"]
+    NAV["Navegador<br/>*.nortelog.localhost:8080"]
+    subgraph WSL["WSL2 · Ubuntu + Docker"]
+      LB["k3d-serverlb<br/>8080 → 80"]
+      S0["server-0<br/>control plane"]
+      A0["agent-0"]
+      A1["agent-1"]
+    end
+  end
+  NAV --> LB
+  LB --> S0
+  LB --> A0
+  LB --> A1
 ```
 
-**Resultado:** a los 6 segundos había un pod nuevo en Running y el Deployment volvía a 3/3.
+**Interior del clúster:** namespace `mini-nortelog`.
 
-## 2. Reparto de carga
-
-**Objetivo:** comprobar que el tráfico se reparte entre las réplicas.
-
-```bash
-for i in $(seq 1 12); do
-  curl -s -H "Host: envios.nortelog.localhost" http://localhost:8080 | grep Hostname
-done | sort | uniq -c
+```mermaid
+flowchart TB
+  ING["Ingress (Traefik)"]
+  ING -->|web.nortelog.localhost| SW["Service web"]
+  ING -->|envios.nortelog.localhost| SE["Service envios"]
+  ING -->|adminer.nortelog.localhost| SA["Service adminer"]
+  SW --> DW["Deployment web<br/>2 Pods nginx"]
+  SE --> DE["Deployment envios<br/>3 Pods whoami"]
+  SA --> DA["Deployment adminer<br/>1 Pod"]
+  DA -->|postgres:5432| SP["Service postgres"]
+  SP --> DP["Deployment postgres<br/>1 Pod"]
+  CM[("ConfigMap<br/>web-html")] -.-> DW
+  SEC[("Secret<br/>postgres-secret")] -.-> DP
+  DP --- PVC[("PVC 1Gi<br/>local-path")]
 ```
 
-**Resultado:** 12 peticiones repartidas 4 / 4 / 4 entre las tres réplicas.
+## 3. Tecnologías
 
-## 3. Escalado 3 → 5 → 2
+| Herramienta | Para qué se usa |
+|-------------|-----------------|
+| k3d 5.9.0 | Crea el clúster con los nodos como contenedores de Docker |
+| K3s v1.37.2 | Distribución ligera de Kubernetes que corre en cada nodo |
+| Traefik | Ingress que trae K3s: reparte el tráfico por nombre de host |
+| nginx 1.30.6 | Web corporativa, con el `index.html` en un ConfigMap |
+| traefik/whoami 1.12.0 | Simula el seguimiento de envíos y muestra qué Pod responde |
+| PostgreSQL 18.7 | Base de datos, con datos en un PVC de `local-path` |
+| Adminer 6.3.2 | Administración web de PostgreSQL |
+| Kustomize | Agrupa los manifiestos para `kubectl apply -k` |
+| Make | Automatiza el ciclo de vida del clúster |
+| GitHub Actions | Valida (yamllint, kubeconform, gitleaks) y despliega en un k3d limpio |
 
-**Objetivo:** cambiar el número de réplicas en caliente y volver al estado del repositorio.
+## 4. Requisitos previos
 
-```bash
-kubectl scale deployment envios -n mini-nortelog --replicas=5
-kubectl scale deployment envios -n mini-nortelog --replicas=2
-kubectl apply -k k8s/
-```
+Probado en **Windows 11 con WSL2 (Ubuntu 26.04 LTS)**.
 
-**Resultado:** 5 pods repartidos por los tres nodos, después 2, y `apply -k` devolvió
-el Deployment a las 3 réplicas del YAML (el repositorio es la fuente de verdad).
+| Herramienta | Versión probada |
+|-------------|-----------------|
+| Docker Desktop / Engine | 4.94.0 / 29.8.2 |
+| k3d | 5.9.0 |
+| kubectl | 1.37.2 |
+| GNU Make | 4.4.1 |
 
-## 4. Actualización fallida y vuelta atrás
+**Memoria:** el clúster completo con todo desplegado usa **unos 1,3 GB de RAM** (medido con `docker stats`).
+Se recomiendan al menos 4 GB libres para WSL (probado con 15 GB). Con `make stop` se libera cuando no se usa.
 
-**Objetivo:** simular una versión defectuosa y deshacerla.
-
-```bash
-kubectl set image deployment/web nginx=nginx:9.99-no-existe -n mini-nortelog
-curl -s -H "Host: web.nortelog.localhost" http://localhost:8080 | grep "<h1>"
-kubectl rollout undo deployment/web -n mini-nortelog
-kubectl apply -k k8s/
-```
-
-**Resultado:** el pod nuevo quedó en ErrImagePull, pero la actualización progresiva
-mantuvo los 2 pods antiguos y la web no dejó de responder. `rollout undo` restauró la versión buena.
-
-## 5. Caída de un nodo
-
-**Objetivo:** apagar `agent-1` y ver cómo reacciona el clúster.
+## 5. Cómo levantarlo
 
 ```bash
-docker stop k3d-mini-nortelog-agent-1
-kubectl get nodes -w
-kubectl get pods -n mini-nortelog -o wide
-docker start k3d-mini-nortelog-agent-1
+git clone https://github.com/marcosgutierrez26/mini-nortelog-k8s.git
+cd mini-nortelog-k8s
+cp .env.example .env        # cambia la contraseña
+make cluster secret deploy test
 ```
 
-**Resultado:**
+URLs desde el navegador de Windows:
 
-- El nodo pasó a NotReady en unos 40 segundos.
-- A los 5 minutos (margen por defecto de Kubernetes) los pods de `agent-1` se
-  recrearon en `server-0` y `agent-0`, y `make test` volvió a dar 4 OK.
-- Al arrancar de nuevo el nodo, volvió a Ready.
+- Web: http://web.nortelog.localhost:8080
+- Envíos: http://envios.nortelog.localhost:8080
+- Adminer: http://adminer.nortelog.localhost:8080 (motor PostgreSQL, servidor `postgres`)
 
-**Hallazgo:** durante esos 5 minutos el Ingress respondía `Empty reply from server`
-y la resolución de nombres falló, aunque las aplicaciones tenían réplicas sanas.
-Traefik y CoreDNS, que K3s instala con **una sola réplica**, estaban en `agent-1`:
-son puntos únicos de fallo. En producción se ejecutarían con varias réplicas.
+| Objetivo | Qué hace |
+|----------|----------|
+| `make cluster` | Crea el clúster desde `k3d/cluster.yaml` |
+| `make images` | Descarga las imágenes y las importa con `k3d image import` |
+| `make secret` | Crea el Secret de PostgreSQL desde `.env` |
+| `make deploy` | `kubectl apply -k k8s/` y espera a que todo esté listo |
+| `make test` | Comprueba que las 3 URLs y PostgreSQL responden |
+| `make stop` / `make start` | Para y arranca el clúster sin borrarlo |
+| `make destroy` | Borra el clúster |
 
-## 6. Persistencia en tres niveles
+Paso a paso y solución de problemas: [runbook RB-01](runbooks/RB-01-despliegue-desde-cero.md).
 
-**Objetivo:** comprobar que los datos de PostgreSQL sobreviven.
+## 6. Estructura del repositorio
 
-```bash
-kubectl exec -n mini-nortelog deploy/postgres -- sh -c \
-  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM envios;"'
+```text
+mini-nortelog-k8s/
+├── README.md
+├── LICENSE                  # MIT
+├── .gitignore               # .env, kubeconfig
+├── .env.example
+├── Makefile
+├── k3d/cluster.yaml         # definición del clúster
+├── k8s/
+│   ├── kustomization.yaml
+│   ├── namespace.yaml
+│   ├── web/                 # configmap, deployment, service
+│   ├── envios/              # deployment, service
+│   ├── postgres/            # deployment, service, pvc (el Secret NO)
+│   ├── adminer/             # deployment, service
+│   └── ingress.yaml
+├── docs/
+│   ├── pruebas.md
+│   └── adr/                 # 001-k3d, 002-postgres-deployment
+├── runbooks/RB-01-despliegue-desde-cero.md
+└── .github/workflows/ci.yml
 ```
 
-Se creó la tabla `envios` con 3 filas (Bilbao, Oviedo, Santander) y se consultó después de cada nivel:
+## 7. Pruebas realizadas
 
-| Nivel | Acción | Datos |
-|-------|--------|-------|
-| 1 | `kubectl delete pod -l app=postgres` | 3 filas |
-| 2 | `kubectl delete deployment postgres` y `make deploy` | 3 filas (PVC siempre Bound) |
-| 3 | `k3d cluster stop` y `k3d cluster start` | 3 filas |
+| Prueba | Resultado |
+|--------|-----------|
+| Autorreparación | Pod de la web repuesto en 4 s |
+| Reparto de carga | 12 peticiones repartidas 4 / 4 / 4 entre los Pods de envíos |
+| Escalado 3 → 5 → 2 | Correcto |
+| Actualización y vuelta atrás | Envíos v1.12.0 → v1.11.0 → v1.12.0 sin cortes |
+| Caída de un nodo | Ingress caído unos 5 min 30 s; recuperación automática |
+| Persistencia | Sobrevive a borrar el Pod y a stop/start; se pierde con destroy |
+| Reconstrucción total | De cero a las 3 URLs en 2 min 21 s |
 
-**Resultado:** los datos viven en el PVC, no en el contenedor.
+Comandos, salidas y explicación: [docs/pruebas.md](docs/pruebas.md).
 
-## 7. Reconstrucción total
+## 8. Limitaciones
 
-**Objetivo:** borrar el clúster y levantarlo de nuevo con un solo comando.
+- **k3d** simula varios nodos dentro de un solo equipo: si cae el equipo, cae todo ([ADR 001](docs/adr/001-k3d.md)).
+- **local-path** guarda los datos en un volumen de un único nodo: sin réplicas ni copias de seguridad, y se pierden con `make destroy`.
+- **PostgreSQL con una réplica** ([ADR 002](docs/adr/002-postgres-deployment.md)): mientras se reinicia no hay base de datos.
+- **Traefik y CoreDNS** tienen una sola réplica: si cae su nodo, las URLs dejan de responder unos minutos (prueba 5).
+- Sin HTTPS, y los Secrets van en base64, no cifrados.
 
-```bash
-make destroy
-time make cluster images secret deploy test
-```
+## 9. Lo que he aprendido
 
-**Resultado:** de cero a los 4 OK en **2 min 21 s**.
+Probar en una máquina limpia descubre fallos que el entorno de trabajo oculta: la pipeline encontró que PostgreSQL
+necesitaba sondas y la reconstrucción total, que había que esperar a Traefik. La caída de un nodo me enseñó que
+también las piezas del sistema necesitan réplicas, y la prueba de persistencia, dónde viven de verdad los datos.
+Mejoraría el proyecto con varias réplicas de Traefik, copias de seguridad de PostgreSQL, escaneo de imágenes con Trivy,
+contenedores sin root y NetworkPolicies.
 
-**Corrección:** el primer intento falló en `make test` porque Traefik aún estaba
-arrancando en el clúster nuevo. Se añadió a `make deploy` la espera a Traefik.
+## 10. Autor y licencia
 
-**Limitación:** al destruir el clúster se pierde el volumen, y con él los datos.
-En producción haría falta una copia de seguridad externa.
+**Marcos Gutiérrez** · 2.º ASIR · Servicios de Red e Internet · Licencia [MIT](LICENSE)
+
+> Proyecto formativo: NorteLog es una empresa ficticia creada para este ejercicio.
