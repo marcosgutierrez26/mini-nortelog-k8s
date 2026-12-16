@@ -1,7 +1,8 @@
 NS  := mini-nortelog
 URL := http://localhost:8080
-
-.PHONY: cluster secret deploy test
+CLUSTER := mini-nortelog
+IMAGES  := nginx:1.30.6-alpine traefik/whoami:v1.12.0 postgres:18.7-alpine adminer:6.3.2-standalone
+.PHONY: cluster images secret deploy test stop start destroy
 
 cluster:
 	k3d cluster create --config k3d/cluster.yaml
@@ -29,3 +30,18 @@ test:
 	curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -o /dev/null -H "Host: adminer.nortelog.localhost" $(URL) && echo "OK adminer"
 	@echo "== postgres =="
 	kubectl exec -n $(NS) deployment/postgres -- pg_isready && echo "OK postgres"
+
+images:
+	for i in $(IMAGES); do docker pull --platform linux/amd64 $$i; done
+	docker save --platform linux/amd64 -o /tmp/nortelog-images.tar $(IMAGES)
+	k3d image import -c $(CLUSTER) /tmp/nortelog-images.tar
+	rm -f /tmp/nortelog-images.tar
+stop:
+	k3d cluster stop $(CLUSTER)
+
+start:
+	k3d cluster start $(CLUSTER)
+	kubectl wait --for=condition=Ready nodes --all --timeout=120s
+
+destroy:
+	k3d cluster delete $(CLUSTER)
