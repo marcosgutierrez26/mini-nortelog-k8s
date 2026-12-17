@@ -1,124 +1,150 @@
 # Pruebas de mini-nortelog-k8s
 
-Pruebas manuales realizadas el 16/12/2026 sobre el clúster k3d local
-(1 server + 2 agents, K3s v1.37.2). Las capturas están en la memoria del proyecto.
+Pruebas realizadas el 16/12/2026 sobre el clúster k3d local (1 server + 2 agents, K3s v1.37.2).
+Cada prueba incluye los comandos y su salida (resumida). Las capturas completas están en la memoria del proyecto.
 
 | N.º | Prueba | Resultado |
 |-----|--------|-----------|
-| 1 | Autorreparación | Superada |
-| 2 | Reparto de carga | Superada |
-| 3 | Escalado 3 → 5 → 2 | Superada |
-| 4 | Actualización fallida y vuelta atrás | Superada |
-| 5 | Caída de un nodo | Superada, con hallazgo |
-| 6 | Persistencia en tres niveles | Superada |
-| 7 | Reconstrucción total | Superada, con corrección |
+| 1 | Autorreparación | Pod de la web repuesto en 4 s |
+| 2 | Reparto de carga | 12 peticiones repartidas 4 / 4 / 4 |
+| 3 | Escalado 3 → 5 → 2 | Correcto |
+| 4 | Actualización y vuelta atrás | Envíos v1.12.0 → v1.11.0 → v1.12.0 |
+| 5 | Caída de un nodo | Ingress caído unos 5 min 30 s; recuperación automática |
+| 6 | Persistencia en tres niveles | Sobrevive a a) y b); se pierde en c) |
+| 7 | Reconstrucción total | De cero a las 3 URLs en 2 min 21 s |
 
 ## 1. Autorreparación
 
-**Objetivo:** comprobar que Kubernetes repone un pod borrado.
-
-```bash
-kubectl delete pod -n mini-nortelog <pod-de-envios> --wait=false
-kubectl get pods -n mini-nortelog -l app=envios -w
-kubectl get deployment envios -n mini-nortelog
+```console
+$ kubectl delete pod -n mini-nortelog web-78dcb8df89-4z2kr --wait=false
+pod "web-78dcb8df89-4z2kr" deleted
+$ kubectl get pods -n mini-nortelog -l app=web -w
+web-78dcb8df89-jb2vb   1/1   Running   0   10h
+web-78dcb8df89-ncw72   1/1   Running   0   4s
+$ kubectl get deployment web -n mini-nortelog
+web   2/2   2   2   10h
 ```
 
-**Resultado:** a los 6 segundos había un pod nuevo en Running y el Deployment volvía a 3/3.
+El ReplicaSet detecta que faltan réplicas y crea un Pod nuevo: en 4 segundos el Deployment vuelve a 2/2.
 
 ## 2. Reparto de carga
 
-**Objetivo:** comprobar que el tráfico se reparte entre las réplicas.
-
-```bash
-for i in $(seq 1 12); do
-  curl -s -H "Host: envios.nortelog.localhost" http://localhost:8080 | grep Hostname
-done | sort | uniq -c
+```console
+$ for i in $(seq 1 12); do
+    curl -s -H "Host: envios.nortelog.localhost" http://localhost:8080 | grep Hostname
+  done | sort | uniq -c
+      4 Hostname: envios-55f5f5bf9f-d2ftm
+      4 Hostname: envios-55f5f5bf9f-ktm5k
+      4 Hostname: envios-55f5f5bf9f-ppzsv
 ```
 
-**Resultado:** 12 peticiones repartidas 4 / 4 / 4 entre las tres réplicas.
+Traefik reparte las peticiones por turnos entre las tres réplicas.
 
 ## 3. Escalado 3 → 5 → 2
 
-**Objetivo:** cambiar el número de réplicas en caliente y volver al estado del repositorio.
-
-```bash
-kubectl scale deployment envios -n mini-nortelog --replicas=5
-kubectl scale deployment envios -n mini-nortelog --replicas=2
-kubectl apply -k k8s/
+```console
+$ kubectl scale deployment envios -n mini-nortelog --replicas=5
+$ kubectl get pods -n mini-nortelog -l app=envios -o wide    # 5 Pods en agent-0, agent-1 y server-0
+$ kubectl scale deployment envios -n mini-nortelog --replicas=2
+$ kubectl get pods -n mini-nortelog -l app=envios            # 2 Pods
+$ kubectl apply -k k8s/
+deployment.apps/envios configured                            # vuelve a 3/3
 ```
 
-**Resultado:** 5 pods repartidos por los tres nodos, después 2, y `apply -k` devolvió
-el Deployment a las 3 réplicas del YAML (el repositorio es la fuente de verdad).
+`kubectl apply -k` devuelve el Deployment a las 3 réplicas del YAML: el repositorio es la fuente de verdad.
 
-## 4. Actualización fallida y vuelta atrás
+## 4. Actualización y vuelta atrás
 
-**Objetivo:** simular una versión defectuosa y deshacerla.
-
-```bash
-kubectl set image deployment/web nginx=nginx:9.99-no-existe -n mini-nortelog
-curl -s -H "Host: web.nortelog.localhost" http://localhost:8080 | grep "<h1>"
-kubectl rollout undo deployment/web -n mini-nortelog
-kubectl apply -k k8s/
+```console
+$ kubectl set image deployment/envios whoami=traefik/whoami:v1.11.0 -n mini-nortelog
+$ kubectl rollout status deployment/envios -n mini-nortelog
+Waiting for deployment "envios" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "envios" rollout to finish: 2 out of 3 new replicas have been updated...
+Waiting for deployment "envios" rollout to finish: 1 old replicas are pending termination...
+deployment "envios" successfully rolled out
+$ kubectl rollout history deployment/envios -n mini-nortelog
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+$ kubectl rollout undo deployment/envios -n mini-nortelog
+$ kubectl get deployment envios -n mini-nortelog -o jsonpath='{.spec.template.spec.containers[0].image}'
+traefik/whoami:v1.12.0
 ```
 
-**Resultado:** el pod nuevo quedó en ErrImagePull, pero la actualización progresiva
-mantuvo los 2 pods antiguos y la web no dejó de responder. `rollout undo` restauró la versión buena.
+La actualización progresiva cambia los Pods de uno en uno, así que el servicio no se interrumpe.
+Al terminar se ejecuta `kubectl apply -k k8s/` para que el clúster vuelva a coincidir con el repositorio.
 
 ## 5. Caída de un nodo
 
-**Objetivo:** apagar `agent-1` y ver cómo reacciona el clúster.
-
-```bash
-docker stop k3d-mini-nortelog-agent-1
-kubectl get nodes -w
-kubectl get pods -n mini-nortelog -o wide
-docker start k3d-mini-nortelog-agent-1
+```console
+$ date +%T; k3d node stop k3d-mini-nortelog-agent-1
+21:12:43
 ```
 
-**Resultado:**
+En `agent-1` estaban Traefik, un Pod de envíos y uno de la web.
 
-- El nodo pasó a NotReady en unos 40 segundos.
-- A los 5 minutos (margen por defecto de Kubernetes) los pods de `agent-1` se
-  recrearon en `server-0` y `agent-0`, y `make test` volvió a dar 4 OK.
-- Al arrancar de nuevo el nodo, volvió a Ready.
+| Hora | Nodo agent-1 | web | envios | adminer | PostgreSQL |
+|------|--------------|-----|--------|---------|------------|
+| 21:12:57 | Ready → NotReady | 000 | 000 | 000 | accepting connections |
+| 21:18:14 | NotReady | Traefik recreado en server-0 | | | |
+| 21:23:31 | NotReady | 200 | 200 | 200 | accepting connections |
+| 21:24:25 | `k3d node start` → Ready | 200 | 200 | 200 | accepting connections |
 
-**Hallazgo:** durante esos 5 minutos el Ingress respondía `Empty reply from server`
-y la resolución de nombres falló, aunque las aplicaciones tenían réplicas sanas.
-Traefik y CoreDNS, que K3s instala con **una sola réplica**, estaban en `agent-1`:
-son puntos únicos de fallo. En producción se ejecutarían con varias réplicas.
+**Qué sigue respondiendo:** PostgreSQL (estaba en otro nodo) y las réplicas de web y envíos de los nodos sanos.
+
+**Qué falla:** las tres URLs, porque Traefik, que K3s instala con **una sola réplica**, estaba en `agent-1`.
+CoreDNS también tiene una sola réplica y, si cae su nodo, falla la resolución de nombres dentro del clúster.
+
+**Qué se recupera solo y cuánto tarda:** a los 5 minutos de margen por defecto Kubernetes recrea en los nodos sanos
+los Pods del nodo caído. Las URLs vuelven a responder unos **5 min 30 s** después de parar el nodo.
 
 ## 6. Persistencia en tres niveles
 
-**Objetivo:** comprobar que los datos de PostgreSQL sobreviven.
-
-```bash
-kubectl exec -n mini-nortelog deploy/postgres -- sh -c \
-  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM envios;"'
+```console
+$ kubectl exec -n mini-nortelog deploy/postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "
+    CREATE TABLE envios (id serial PRIMARY KEY, destino text);
+    INSERT INTO envios (destino) VALUES ('"'"'Bilbao'"'"'), ('"'"'Oviedo'"'"'), ('"'"'Santander'"'"');"'
 ```
 
-Se creó la tabla `envios` con 3 filas (Bilbao, Oviedo, Santander) y se consultó después de cada nivel:
+| Nivel | Acción | Resultado |
+|-------|--------|-----------|
+| a | `kubectl delete pod -l app=postgres` | 3 filas: los datos sobreviven |
+| b | `make stop` y `make start` | 3 filas: los datos sobreviven |
+| c | `make destroy` y `make cluster secret deploy` | `ERROR: relation "envios" does not exist`: los datos se pierden |
 
-| Nivel | Acción | Datos |
-|-------|--------|-------|
-| 1 | `kubectl delete pod -l app=postgres` | 3 filas |
-| 2 | `kubectl delete deployment postgres` y `make deploy` | 3 filas (PVC siempre Bound) |
-| 3 | `k3d cluster stop` y `k3d cluster start` | 3 filas |
+**Dónde guarda local-path los datos:**
 
-**Resultado:** los datos viven en el PVC, no en el contenedor.
+```console
+$ kubectl get pv -o custom-columns=RUTA:.spec.local.path,NODO:...
+/var/lib/rancher/k3s/storage/pvc-95067216-..._mini-nortelog_postgres-data   k3d-mini-nortelog-agent-0
+$ docker exec k3d-mini-nortelog-agent-0 ls /var/lib/rancher/k3s/storage/pvc-95067216-..._postgres-data
+18
+$ docker inspect k3d-mini-nortelog-agent-0 --format '{{range .Mounts}}{{.Type}} {{.Destination}}{{"\n"}}{{end}}'
+volume /var/lib/rancher/k3s
+...
+```
+
+**Explicación:** local-path guarda los datos en una carpeta del nodo (`/var/lib/rancher/k3s/storage`).
+Como los nodos de k3d son contenedores de Docker, esa carpeta vive en un **volumen de Docker del contenedor del nodo**.
+
+- **a)** Borrar el Pod no toca el PVC ni la carpeta: el Pod nuevo se monta en el mismo disco.
+- **b)** `make stop` para los contenedores de los nodos sin borrarlos, y sus volúmenes siguen intactos.
+- **c)** `make destroy` borra los contenedores de los nodos **y sus volúmenes**, así que los datos desaparecen.
+  Para conservarlos haría falta una copia de seguridad (`pg_dump`) o montar una carpeta del equipo en los nodos.
 
 ## 7. Reconstrucción total
 
-**Objetivo:** borrar el clúster y levantarlo de nuevo con un solo comando.
+```console
+$ make destroy
+$ time make cluster images secret deploy test
+...
+OK web
+OK envios
+OK adminer
+OK postgres
 
-```bash
-make destroy
-time make cluster images secret deploy test
+real    2m21.272s
 ```
 
-**Resultado:** de cero a los 4 OK en **2 min 21 s**.
-
-**Corrección:** el primer intento falló en `make test` porque Traefik aún estaba
-arrancando en el clúster nuevo. Se añadió a `make deploy` la espera a Traefik.
-
-**Limitación:** al destruir el clúster se pierde el volumen, y con él los datos.
-En producción haría falta una copia de seguridad externa.
+De un clúster borrado a las tres URLs funcionando en **2 min 21 s**.
+El primer intento falló en `make test` porque Traefik aún arrancaba; se añadió a `make deploy` la espera a Traefik.
